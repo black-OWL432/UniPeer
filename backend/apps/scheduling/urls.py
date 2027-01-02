@@ -1,3 +1,87 @@
 """Scheduling URL patterns."""
 
-urlpatterns: list = []
+from django.urls import path
+
+from apps.scheduling.views import (
+    AvailableSlotsView,
+    TutorAvailabilityDetailView,
+    TutorAvailabilityListCreateView,
+    TutoringRequestAcceptView,
+    TutoringRequestCancelView,
+    TutoringRequestDeclineView,
+    TutoringRequestListCreateView,
+    TutoringRequestTargetView,
+    TutoringSessionCancelView,
+    TutoringSessionDetailView,
+    TutoringSessionListView,
+    WeeklyClassBlockDetailView,
+    WeeklyClassBlockListCreateView,
+)
+
+urlpatterns = [
+    path(
+        "timetable/blocks/",
+        WeeklyClassBlockListCreateView.as_view(),
+        name="timetable-block-list",
+    ),
+    path(
+        "timetable/blocks/<int:pk>/",
+        WeeklyClassBlockDetailView.as_view(),
+        name="timetable-block-detail",
+    ),
+    path(
+        "tutors/me/availability/",
+        TutorAvailabilityListCreateView.as_view(),
+        name="tutor-availability-list",
+    ),
+    path(
+        "tutors/me/availability/<int:pk>/",
+        TutorAvailabilityDetailView.as_view(),
+        name="tutor-availability-detail",
+    ),
+    path(
+        "scheduling/slots/",
+        AvailableSlotsView.as_view(),
+        name="scheduling-slots",
+    ),
+    path(
+        "tutoring/requests/",
+        TutoringRequestListCreateView.as_view(),
+        name="tutoring-request-list",
+    ),
+    path(
+        "tutoring/requests/<int:pk>/target/",
+        TutoringRequestTargetView.as_view(),
+        name="tutoring-request-target",
+    ),
+    path(
+        "tutoring/requests/<int:pk>/accept/",
+        TutoringRequestAcceptView.as_view(),
+        name="tutoring-request-accept",
+    ),
+    path(
+        "tutoring/requests/<int:pk>/decline/",
+        TutoringRequestDeclineView.as_view(),
+        name="tutoring-request-decline",
+    ),
+    path(
+        "tutoring/requests/<int:pk>/cancel/",
+        TutoringRequestCancelView.as_view(),
+        name="tutoring-request-cancel",
+    ),
+    path(
+        "sessions/",
+        TutoringSessionListView.as_view(),
+        name="tutoring-session-list",
+    ),
+    path(
+        "sessions/<int:pk>/",
+        TutoringSessionDetailView.as_view(),
+        name="tutoring-session-detail",
+    ),
+    path(
+        "sessions/<int:pk>/cancel/",
+        TutoringSessionCancelView.as_view(),
+        name="tutoring-session-cancel",
+    ),
+]
