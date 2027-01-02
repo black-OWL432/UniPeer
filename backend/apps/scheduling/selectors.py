@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -124,13 +125,14 @@ def split_interval_by_local_dates(
     return segments
 
 
-def get_tutor_weekly_booked_seconds_map(
-    tutor_id: int,
+def get_tutors_weekly_booked_seconds_map(
+    tutor_ids: Sequence[int],
     week_start_dates: set[date],
-) -> dict[date, int]:
-    """Batch-compute SCHEDULED + COMPLETED booked seconds per ISO week Monday in KL time."""
-    if not week_start_dates:
-        return {}
+) -> dict[int, dict[date, int]]:
+    """Batch-compute SCHEDULED + COMPLETED booked seconds per tutor per ISO week Monday."""
+    unique_tutor_ids = list(dict.fromkeys(tutor_ids))
+    if not unique_tutor_ids or not week_start_dates:
+        return {tid: {monday: 0 for monday in week_start_dates} for tid in unique_tutor_ids}
 
     min_monday = min(week_start_dates)
     max_monday = max(week_start_dates)
@@ -139,14 +141,16 @@ def get_tutor_weekly_booked_seconds_map(
 
     sessions = list(
         TutoringSession.objects.filter(
-            tutor_id=tutor_id,
+            tutor_id__in=unique_tutor_ids,
             status__in=[TutoringSession.Status.SCHEDULED, TutoringSession.Status.COMPLETED],
             start_at__lt=overall_end,
             end_at__gt=overall_start,
-        ).values_list("start_at", "end_at")
+        ).values_list("tutor_id", "start_at", "end_at")
     )
 
-    totals: dict[date, int] = {monday: 0 for monday in week_start_dates}
+    totals: dict[int, dict[date, int]] = {
+        tid: {monday: 0 for monday in week_start_dates} for tid in unique_tutor_ids
+    }
     week_ranges = [
         (
             monday,
@@ -156,41 +160,58 @@ def get_tutor_weekly_booked_seconds_map(
         for monday in week_start_dates
     ]
 
-    for sess_start, sess_end in sessions:
+    for tid, sess_start, sess_end in sessions:
+        tutor_totals = totals[tid]
         for monday, week_start, week_end in week_ranges:
             overlap_start = max(sess_start, week_start)
             overlap_end = min(sess_end, week_end)
             if overlap_start < overlap_end:
-                totals[monday] += int((overlap_end - overlap_start).total_seconds())
+                tutor_totals[monday] += int((overlap_end - overlap_start).total_seconds())
 
     return totals
 
 
+def get_tutor_weekly_booked_seconds_map(
+    tutor_id: int,
+    week_start_dates: set[date],
+) -> dict[date, int]:
+    """Batch-compute SCHEDULED + COMPLETED booked seconds per ISO week Monday in KL time."""
+    if not week_start_dates:
+        return {}
+    return get_tutors_weekly_booked_seconds_map([tutor_id], week_start_dates)[tutor_id]
+
+
+def get_tutors_weekly_booked_hours_batch(
+    tutor_ids: Sequence[int],
+    reference_date: date,
+) -> dict[int, float]:
+    """Batch-compute SCHEDULED + COMPLETED weekly booked hours for multiple tutors in 1 query."""
+    unique_tutor_ids = list(dict.fromkeys(tutor_ids))
+    if not unique_tutor_ids:
+        return {}
+    week_start_date, _, _ = iso_week_bounds(reference_date)
+    seconds_by_tutor = get_tutors_weekly_booked_seconds_map(unique_tutor_ids, {week_start_date})
+    return {
+        tid: round(seconds_by_tutor[tid][week_start_date] / 3600.0, 4)
+        for tid in unique_tutor_ids
+    }
+
+
 def get_tutor_weekly_booked_hours(tutor_id: int, reference_date: date) -> float:
     """Return total SCHEDULED + COMPLETED hours booked for a tutor in the ISO week."""
-    week_start_date, _, _ = iso_week_bounds(reference_date)
-    booked_seconds = get_tutor_weekly_booked_seconds_map(tutor_id, {week_start_date})[
-        week_start_date
-    ]
-    return round(booked_seconds / 3600.0, 4)
+    return get_tutors_weekly_booked_hours_batch([tutor_id], reference_date)[tutor_id]
 
 
-def compute_available_slots(
-    tutor_id: int,
+def _compute_available_slots_for_tutors(
+    tutor_ids: Sequence[int],
     student_id: int,
     date_from: date,
     date_to: date,
     duration_minutes: int = 60,
-) -> list[dict[str, Any]]:
-    """Return conflict-free candidate slots for a tutor-student pair in Asia/Kuala_Lumpur.
-
-    Each returned item has shape:
-    {
-        "start_at": datetime (tz-aware in Asia/Kuala_Lumpur),
-        "end_at": datetime (tz-aware in Asia/Kuala_Lumpur),
-        "date": str (ISO YYYY-MM-DD in Asia/Kuala_Lumpur),
-    }
-    """
+    *,
+    strict_tutor_check: bool = False,
+) -> dict[int, list[dict[str, Any]]]:
+    """Compute conflict-free slots for one or more tutors in O(1) constant batched queries."""
     start_date = to_local_date(date_from)
     end_date = to_local_date(date_to)
 
@@ -213,66 +234,99 @@ def compute_available_slots(
             errors={"duration_minutes": ["Must be one of 30, 60, 90, or 120."]},
         )
 
-    tutor = TutorProfile.objects.select_related("user").filter(pk=tutor_id).first()
-    if (
-        tutor is None
-        or not tutor.user.is_active
-        or tutor.user.tutor_status != User.TutorStatus.APPROVED
-    ):
+    unique_tutor_ids = list(dict.fromkeys(tutor_ids))
+    if not unique_tutor_ids:
+        return {}
+
+    result: dict[int, list[dict[str, Any]]] = {tid: [] for tid in unique_tutor_ids}
+
+    tutors_by_id = {
+        tutor.pk: tutor
+        for tutor in TutorProfile.objects.select_related("user").filter(pk__in=unique_tutor_ids)
+    }
+    eligible_tutors: dict[int, TutorProfile] = {
+        tid: tutor
+        for tid, tutor in tutors_by_id.items()
+        if tutor.user.is_active and tutor.user.tutor_status == User.TutorStatus.APPROVED
+    }
+    if strict_tutor_check and len(eligible_tutors) != len(unique_tutor_ids):
         raise DomainValidationError(
             detail="Selected tutor must be an active, approved peer tutor.",
             code="TUTOR_UNAVAILABLE",
             errors={"tutor_id": ["Selected tutor must be an active, approved peer tutor."]},
         )
+    if not eligible_tutors:
+        return result
 
     dates = [start_date + timedelta(days=offset) for offset in range(day_count)]
     week_mondays = {d - timedelta(days=d.weekday()) for d in dates}
+    eligible_tutor_ids = [tid for tid in unique_tutor_ids if tid in eligible_tutors]
 
-    booked_seconds_by_week = get_tutor_weekly_booked_seconds_map(tutor.pk, week_mondays)
+    booked_seconds_by_tutor_week = get_tutors_weekly_booked_seconds_map(
+        eligible_tutor_ids,
+        week_mondays,
+    )
     duration_seconds = duration_minutes * 60
-    max_weekly_seconds = tutor.max_weekly_hours * 3600
 
-    eligible_weeks = {
-        monday
-        for monday, booked_sec in booked_seconds_by_week.items()
-        if booked_sec + duration_seconds <= max_weekly_seconds
-    }
-    if not eligible_weeks:
-        return []
+    eligible_dates_by_tutor: dict[int, list[date]] = {}
+    for tid in eligible_tutor_ids:
+        max_weekly_seconds = eligible_tutors[tid].max_weekly_hours * 3600
+        eligible_weeks = {
+            monday
+            for monday, booked_sec in booked_seconds_by_tutor_week[tid].items()
+            if booked_sec + duration_seconds <= max_weekly_seconds
+        }
+        if eligible_weeks:
+            tutor_dates = [
+                d for d in dates if (d - timedelta(days=d.weekday())) in eligible_weeks
+            ]
+            if tutor_dates:
+                eligible_dates_by_tutor[tid] = tutor_dates
 
-    eligible_dates = [d for d in dates if (d - timedelta(days=d.weekday())) in eligible_weeks]
-    if not eligible_dates:
-        return []
+    capacity_tutor_ids = list(eligible_dates_by_tutor.keys())
+    if not capacity_tutor_ids:
+        return result
 
-    avail_by_day: dict[int, list[tuple[time, time]]] = defaultdict(list)
-    for dow, avail_start, avail_end in TutorAvailability.objects.filter(
-        tutor_id=tutor.pk,
+    avail_by_tutor_day: dict[int, dict[int, list[tuple[time, time]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for tid, dow, avail_start, avail_end in TutorAvailability.objects.filter(
+        tutor_id__in=capacity_tutor_ids,
         is_active=True,
-    ).values_list("day_of_week", "start_time", "end_time"):
-        avail_by_day[dow].append((avail_start, avail_end))
+    ).values_list("tutor_id", "day_of_week", "start_time", "end_time"):
+        avail_by_tutor_day[tid][dow].append((avail_start, avail_end))
 
-    if not avail_by_day:
-        return []
+    active_tutor_ids = [tid for tid in capacity_tutor_ids if avail_by_tutor_day.get(tid)]
+    if not active_tutor_ids:
+        return result
 
-    participant_ids = {tutor.pk, student_id}
-    blocks_by_day: dict[int, list[tuple[time, time]]] = defaultdict(list)
-    for dow, block_start, block_end in WeeklyClassBlock.objects.filter(
-        user_id__in=participant_ids,
-    ).values_list("day_of_week", "start_time", "end_time"):
-        blocks_by_day[dow].append((block_start, block_end))
+    all_participant_ids = set(active_tutor_ids) | {student_id}
+    blocks_by_user_day: dict[int, dict[int, list[tuple[time, time]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for uid, dow, block_start, block_end in WeeklyClassBlock.objects.filter(
+        user_id__in=all_participant_ids,
+    ).values_list("user_id", "day_of_week", "start_time", "end_time"):
+        blocks_by_user_day[uid][dow].append((block_start, block_end))
 
-    range_start = datetime.combine(eligible_dates[0], time.min, tzinfo=KL_TZ)
-    range_end = datetime.combine(eligible_dates[-1] + timedelta(days=1), time.min, tzinfo=KL_TZ)
+    all_eligible_dates = sorted(
+        {d for tid in active_tutor_ids for d in eligible_dates_by_tutor[tid]}
+    )
+    range_start = datetime.combine(all_eligible_dates[0], time.min, tzinfo=KL_TZ)
+    range_end = datetime.combine(all_eligible_dates[-1] + timedelta(days=1), time.min, tzinfo=KL_TZ)
 
-    scheduled_blockers: list[tuple[datetime, datetime]] = [
-        (sess_start.astimezone(KL_TZ), sess_end.astimezone(KL_TZ))
-        for sess_start, sess_end in TutoringSession.objects.filter(
-            Q(tutor_id__in=participant_ids) | Q(student_id__in=participant_ids),
-            status=TutoringSession.Status.SCHEDULED,
-            start_at__lt=range_end,
-            end_at__gt=range_start,
-        ).values_list("start_at", "end_at")
-    ]
+    scheduled_blockers_by_user: dict[int, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for sess_tutor_id, sess_student_id, sess_start, sess_end in TutoringSession.objects.filter(
+        Q(tutor_id__in=all_participant_ids) | Q(student_id__in=all_participant_ids),
+        status=TutoringSession.Status.SCHEDULED,
+        start_at__lt=range_end,
+        end_at__gt=range_start,
+    ).values_list("tutor_id", "student_id", "start_at", "end_at"):
+        interval = (sess_start.astimezone(KL_TZ), sess_end.astimezone(KL_TZ))
+        if sess_tutor_id in all_participant_ids:
+            scheduled_blockers_by_user[sess_tutor_id].append(interval)
+        if sess_student_id in all_participant_ids:
+            scheduled_blockers_by_user[sess_student_id].append(interval)
 
     pending_blockers: list[tuple[datetime, datetime]] = [
         (req_start.astimezone(KL_TZ), req_end.astimezone(KL_TZ))
@@ -284,57 +338,112 @@ def compute_available_slots(
         ).values_list("requested_start_at", "requested_end_at")
     ]
 
-    fixed_blockers = merge_intervals(scheduled_blockers + pending_blockers)
+    student_fixed_blockers = scheduled_blockers_by_user[student_id] + pending_blockers
+    student_blocks_by_day = blocks_by_user_day[student_id]
     now_kl = timezone.now().astimezone(KL_TZ)
     step = timedelta(minutes=duration_minutes)
 
-    slots: list[dict[str, Any]] = []
-    for current_date in eligible_dates:
-        dow = current_date.weekday()
-        day_windows = avail_by_day.get(dow)
-        if not day_windows:
-            continue
+    for tid in active_tutor_ids:
+        avail_by_day = avail_by_tutor_day[tid]
+        fixed_blockers = merge_intervals(student_fixed_blockers + scheduled_blockers_by_user[tid])
+        tutor_blocks_by_day = blocks_by_user_day[tid]
 
-        day_start = datetime.combine(current_date, time.min, tzinfo=KL_TZ)
-        day_end = day_start + timedelta(days=1)
-        if day_end <= now_kl:
-            continue
-
-        base_intervals = [
-            (
-                datetime.combine(current_date, w_start, tzinfo=KL_TZ),
-                datetime.combine(current_date, w_end, tzinfo=KL_TZ),
-            )
-            for w_start, w_end in day_windows
-        ]
-
-        day_blockers: list[tuple[datetime, datetime]] = [
-            (
-                datetime.combine(current_date, b_start, tzinfo=KL_TZ),
-                datetime.combine(current_date, b_end, tzinfo=KL_TZ),
-            )
-            for b_start, b_end in blocks_by_day.get(dow, [])
-        ]
-        for blk_start, blk_end in fixed_blockers:
-            if blk_end <= day_start:
+        slots: list[dict[str, Any]] = []
+        for current_date in eligible_dates_by_tutor[tid]:
+            dow = current_date.weekday()
+            day_windows = avail_by_day.get(dow)
+            if not day_windows:
                 continue
-            if blk_start >= day_end:
-                break
-            day_blockers.append((max(blk_start, day_start), min(blk_end, day_end)))
 
-        free_intervals = subtract_intervals(base_intervals, day_blockers)
-        date_iso = current_date.isoformat()
-        for free_start, free_end in free_intervals:
-            cursor = free_start
-            while cursor + step <= free_end:
-                if cursor > now_kl:
-                    slots.append(
-                        {
-                            "start_at": cursor,
-                            "end_at": cursor + step,
-                            "date": date_iso,
-                        }
-                    )
-                cursor += step
+            day_start = datetime.combine(current_date, time.min, tzinfo=KL_TZ)
+            day_end = day_start + timedelta(days=1)
+            if day_end <= now_kl:
+                continue
 
-    return slots
+            base_intervals = [
+                (
+                    datetime.combine(current_date, w_start, tzinfo=KL_TZ),
+                    datetime.combine(current_date, w_end, tzinfo=KL_TZ),
+                )
+                for w_start, w_end in day_windows
+            ]
+
+            day_blockers: list[tuple[datetime, datetime]] = [
+                (
+                    datetime.combine(current_date, b_start, tzinfo=KL_TZ),
+                    datetime.combine(current_date, b_end, tzinfo=KL_TZ),
+                )
+                for b_start, b_end in (
+                    *tutor_blocks_by_day.get(dow, ()),
+                    *student_blocks_by_day.get(dow, ()),
+                )
+            ]
+            for blk_start, blk_end in fixed_blockers:
+                if blk_end <= day_start:
+                    continue
+                if blk_start >= day_end:
+                    break
+                day_blockers.append((max(blk_start, day_start), min(blk_end, day_end)))
+
+            free_intervals = subtract_intervals(base_intervals, day_blockers)
+            date_iso = current_date.isoformat()
+            for free_start, free_end in free_intervals:
+                cursor = free_start
+                while cursor + step <= free_end:
+                    if cursor > now_kl:
+                        slots.append(
+                            {
+                                "start_at": cursor,
+                                "end_at": cursor + step,
+                                "date": date_iso,
+                            }
+                        )
+                    cursor += step
+
+        result[tid] = slots
+
+    return result
+
+
+def compute_available_slots_batch(
+    tutor_ids: Sequence[int],
+    student_id: int,
+    date_from: date,
+    date_to: date,
+    duration_minutes: int = 60,
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-compute conflict-free candidate slots for multiple tutors in O(1) queries."""
+    return _compute_available_slots_for_tutors(
+        tutor_ids=tutor_ids,
+        student_id=student_id,
+        date_from=date_from,
+        date_to=date_to,
+        duration_minutes=duration_minutes,
+        strict_tutor_check=False,
+    )
+
+
+def compute_available_slots(
+    tutor_id: int,
+    student_id: int,
+    date_from: date,
+    date_to: date,
+    duration_minutes: int = 60,
+) -> list[dict[str, Any]]:
+    """Return conflict-free candidate slots for a tutor-student pair in Asia/Kuala_Lumpur.
+
+    Each returned item has shape:
+    {
+        "start_at": datetime (tz-aware in Asia/Kuala_Lumpur),
+        "end_at": datetime (tz-aware in Asia/Kuala_Lumpur),
+        "date": str (ISO YYYY-MM-DD in Asia/Kuala_Lumpur),
+    }
+    """
+    return _compute_available_slots_for_tutors(
+        tutor_ids=[tutor_id],
+        student_id=student_id,
+        date_from=date_from,
+        date_to=date_to,
+        duration_minutes=duration_minutes,
+        strict_tutor_check=True,
+    )[tutor_id]

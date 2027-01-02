@@ -86,14 +86,10 @@ def _resolve_view_mode(user: User, raw_mode: str | None) -> str:
 
 
 def _build_weak_topics_map(pairs: set[tuple[int, int]]) -> dict[tuple[int, int], list[dict]]:
-    """Fetch diagnostic weak topics once per unique (student_id, subject_id) pair on a page."""
-    return {
-        (student_id, subject_id): diagnostics_selectors.get_student_weak_topics(
-            student_id,
-            subject_id,
-        )
-        for student_id, subject_id in pairs
-    }
+    """Batch-fetch diagnostic weak topics for all unique (student_id, subject_id) pairs."""
+    if not pairs:
+        return {}
+    return diagnostics_selectors.get_students_weak_topics_batch(pairs)
 
 
 def _validate_date_range_params(query_params: Any) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 from unittest.mock import patch
@@ -23,9 +23,19 @@ from apps.diagnostics.models import (
     QuizOption,
     QuizQuestion,
 )
-from apps.diagnostics.selectors import WEAK_TOPIC_THRESHOLD, get_student_weak_topics
+from apps.diagnostics.selectors import (
+    WEAK_TOPIC_THRESHOLD,
+    get_student_weak_topics,
+    get_students_weak_topics_batch,
+)
 from apps.progress.models import LearningProgress, TutorEvaluation
-from apps.scheduling.models import TutoringRequest, TutoringSession
+from apps.scheduling.models import (
+    DayOfWeek,
+    TutorAvailability,
+    TutoringRequest,
+    TutoringSession,
+    WeeklyClassBlock,
+)
 
 KL_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 TEST_PASSWORD = "UniPeerStrong123!"
@@ -119,12 +129,14 @@ def _make_completed_session(
     topic: Topic | None = None,
     days_ago: int = 3,
     hour: int = 14,
+    start_at: datetime | None = None,
     session_status: str = TutoringSession.Status.COMPLETED,
 ) -> TutoringSession:
-    start_at = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(
-        days=days_ago
-    )
-    start_at = start_at.replace(hour=hour)
+    if start_at is None:
+        start_at = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(
+            days=days_ago
+        )
+        start_at = start_at.replace(hour=hour)
     end_at = start_at + timedelta(hours=1)
     req = TutoringRequest.objects.create(
         student=student,
@@ -954,21 +966,24 @@ class TestTutorRecommendations:
             achieved_grade=TutorSubjectOffering.AchievedGrade.A_PLUS,
             approval_status=TutorSubjectOffering.ApprovalStatus.APPROVED,
         )
+        # Pin sessions into the current KL ISO week so weekly booked_hours is deterministic
+        # regardless of which weekday the test suite runs on.
+        today_kl = timezone.localdate()
+        current_week_monday = today_kl - timedelta(days=today_kl.weekday())
+
         s1 = _make_completed_session(
             student=other_student,
             tutor=t1_prof,
             subject=subject,
             topic=topics[1],
-            days_ago=4,
-            hour=10,
+            start_at=datetime.combine(current_week_monday, time(10, 0), tzinfo=KL_TZ),
         )
         s2 = _make_completed_session(
             student=other_student,
             tutor=t1_prof,
             subject=subject,
             topic=topics[1],
-            days_ago=2,
-            hour=12,
+            start_at=datetime.combine(current_week_monday, time(12, 0), tzinfo=KL_TZ),
         )
         LearningProgress.objects.create(
             session=s1,
@@ -1000,8 +1015,7 @@ class TestTutorRecommendations:
             tutor=t2_prof,
             subject=subject,
             topic=topics[1],
-            days_ago=3,
-            hour=15,
+            start_at=datetime.combine(current_week_monday, time(15, 0), tzinfo=KL_TZ),
         )
         LearningProgress.objects.create(
             session=s3,
@@ -1078,17 +1092,19 @@ class TestTutorRecommendations:
             == 400
         )
 
-        # 1) Direct call using Stage 1 stub selectors ([] slots, 0.0 booked hours)
-        stub_resp = client.get(f"/api/tutors/recommendations/?subject_id={subject.id}")
-        assert stub_resp.status_code == status.HTTP_200_OK
-        stub_items = stub_resp.json()
-        assert [r["tutor_id"] for r in stub_items] == [t1_user.id, t2_user.id]
-        assert stub_items[0]["available_slot_count"] == 0
-        assert stub_items[0]["next_available_slot"] is None
-        assert stub_items[0]["booked_hours"] == 0.0
-        assert stub_items[1]["program"] == ""
-        assert stub_items[1]["avg_rating"] is None
-        assert stub_items[1]["avg_clarity_rating"] is None
+        # 1) Direct call using real scheduling selectors (no availability windows yet;
+        #    real weekly booked hours reflect s1+s2 = 2.0h for Tutor 1 and s3 = 1.0h for Tutor 2)
+        direct_resp = client.get(f"/api/tutors/recommendations/?subject_id={subject.id}")
+        assert direct_resp.status_code == status.HTTP_200_OK
+        direct_items = direct_resp.json()
+        assert [r["tutor_id"] for r in direct_items] == [t1_user.id, t2_user.id]
+        assert direct_items[0]["available_slot_count"] == 0
+        assert direct_items[0]["next_available_slot"] is None
+        assert direct_items[0]["booked_hours"] == 2.0
+        assert direct_items[1]["booked_hours"] == 1.0
+        assert direct_items[1]["program"] == ""
+        assert direct_items[1]["avg_rating"] is None
+        assert direct_items[1]["avg_clarity_rating"] is None
 
         # Verify request.user (self) is excluded when t1_user queries recommendations
         t1_self_resp = _auth_client(t1_user).get(
@@ -1096,7 +1112,7 @@ class TestTutorRecommendations:
         )
         assert [r["tutor_id"] for r in t1_self_resp.json()] == [t2_user.id]
 
-        # 2) Monkeypatched scheduling selectors to test full 5-factor math & ranking flip!
+        # 2) Monkeypatched batched scheduling selectors to test full 5-factor math & ranking flip!
         slot_1 = datetime(2027, 2, 2, 14, 0, tzinfo=KL_TZ)
         slot_2 = datetime(2027, 2, 3, 14, 0, tzinfo=KL_TZ)
         slot_3 = datetime(2027, 2, 4, 14, 0, tzinfo=KL_TZ)
@@ -1104,36 +1120,44 @@ class TestTutorRecommendations:
         slot_5 = datetime(2027, 2, 6, 14, 0, tzinfo=KL_TZ)
         slot_6 = datetime(2027, 2, 7, 14, 0, tzinfo=KL_TZ)
 
-        def fake_slots(
-            tutor_id: int,
+        def fake_slots_batch(
+            tutor_ids: list[int],
             student_id: int,
             date_from: date,
             date_to: date,
             duration_minutes: int = 60,
-        ) -> list[dict[str, Any]]:
-            if tutor_id == t1_user.id:
-                # 1 slot -> S_availability = 20
-                return [{"start_at": slot_2, "end_at": slot_2 + timedelta(hours=1)}]
-            if tutor_id == t2_user.id:
-                # 6 slots -> S_availability capped at 100, unsorted to test earliest selection
-                return [
-                    {"start_at": s, "end_at": s + timedelta(hours=1)}
-                    for s in [slot_6, slot_2, slot_1, slot_4, slot_5, slot_3]
-                ]
-            return []
+        ) -> dict[int, list[dict[str, Any]]]:
+            out: dict[int, list[dict[str, Any]]] = {}
+            for tid in tutor_ids:
+                if tid == t1_user.id:
+                    # 1 slot -> S_availability = 20
+                    out[tid] = [{"start_at": slot_2, "end_at": slot_2 + timedelta(hours=1)}]
+                elif tid == t2_user.id:
+                    # 6 slots -> S_availability capped at 100, unsorted to test earliest selection
+                    out[tid] = [
+                        {"start_at": s, "end_at": s + timedelta(hours=1)}
+                        for s in [slot_6, slot_2, slot_1, slot_4, slot_5, slot_3]
+                    ]
+                else:
+                    out[tid] = []
+            return out
 
-        def fake_booked_hours(tutor_id: int, reference_date: date) -> float:
-            if tutor_id == t1_user.id:
-                # 8 of 10 hours booked -> S_capacity = 20.0
-                return 8.0
-            if tutor_id == t2_user.id:
-                # 0 of 8 hours booked -> S_capacity = 100.0
-                return 0.0
-            return 0.0
+        def fake_booked_hours_batch(
+            tutor_ids: list[int],
+            reference_date: date,
+        ) -> dict[int, float]:
+            return {
+                tid: 8.0 if tid == t1_user.id else 0.0
+                for tid in tutor_ids
+            }
 
-        monkeypatch.setattr("apps.scheduling.selectors.compute_available_slots", fake_slots)
         monkeypatch.setattr(
-            "apps.scheduling.selectors.get_tutor_weekly_booked_hours", fake_booked_hours
+            "apps.scheduling.selectors.compute_available_slots_batch",
+            fake_slots_batch,
+        )
+        monkeypatch.setattr(
+            "apps.scheduling.selectors.get_tutors_weekly_booked_hours_batch",
+            fake_booked_hours_batch,
         )
 
         ranked_resp = client.get(
@@ -1357,10 +1381,11 @@ class TestRBACAndQueryEfficiency:
                 )
             quizzes.append(quiz)
 
-        # Seed 5 eligible tutors with evaluations & learning progress
+        # Seed 5 eligible tutors with availability, class blocks, evaluations & learning progress
         other_student = _make_user("q_peer@mmu.edu.my")
-        for idx in range(5):
-            _, t_prof = _make_tutor(
+
+        def _seed_perf_tutor(idx: int) -> None:
+            t_user, t_prof = _make_tutor(
                 f"q_tutor_{idx}@mmu.edu.my",
                 full_name=f"Tutor {idx}",
                 student_id_no=f"121190000{idx}",
@@ -1370,6 +1395,20 @@ class TestRBACAndQueryEfficiency:
                 subject=subject,
                 achieved_grade=TutorSubjectOffering.AchievedGrade.A,
                 approval_status=TutorSubjectOffering.ApprovalStatus.APPROVED,
+            )
+            TutorAvailability.objects.create(
+                tutor=t_prof,
+                day_of_week=DayOfWeek.MONDAY,
+                start_time=time(10, 0),
+                end_time=time(14, 0),
+                is_active=True,
+            )
+            WeeklyClassBlock.objects.create(
+                user=t_user,
+                day_of_week=DayOfWeek.MONDAY,
+                start_time=time(11, 0),
+                end_time=time(12, 0),
+                label=f"Lecture {idx}",
             )
             sess = _make_completed_session(
                 student=other_student,
@@ -1386,6 +1425,9 @@ class TestRBACAndQueryEfficiency:
                 notes="Good progress",
                 progress_score=80,
             )
+
+        for idx in range(5):
+            _seed_perf_tutor(idx)
 
         c_coord = _auth_client(coordinator)
         c_stud = _auth_client(student)
@@ -1425,16 +1467,43 @@ class TestRBACAndQueryEfficiency:
             assert resp.status_code == 200
             assert len(resp.json()) == 3
 
-        # 7) Tutor recommendations (5 tutors):
-        #    subject check (1) + offerings/tutor/user/profile (1) + eval aggregates (1)
-        #    + student weak topics (2: latest attempts + grouped answers)
-        #    (no weak topics since all 100% -> 5 queries; with explicit topic_id -> 5 queries)
-        with django_assert_num_queries(5):
-            resp = c_stud.get(
-                f"/api/tutors/recommendations/?subject_id={subject.id}&topic_id={topics[0].id}"
-            )
+        # 7) Tutor recommendations (O(1) constant 12 queries with full batched slot carving):
+        #    subject check (1) + topic check (1) + offerings/tutor/user/profile (1)
+        #    + eval aggregates (1) + topic match progress (1)
+        #    + compute_available_slots_batch (6: profiles, booked_sec, avail, class_blocks,
+        #      scheduled_sessions, pending_requests)
+        #    + get_tutors_weekly_booked_hours_batch (1) = 12 constant queries for ANY tutor count!
+        future_start = timezone.localdate() + timedelta(days=7)
+        future_end = future_start + timedelta(days=6)
+        rec_url = (
+            f"/api/tutors/recommendations/?subject_id={subject.id}&topic_id={topics[0].id}"
+            f"&date_from={future_start.isoformat()}&date_to={future_end.isoformat()}"
+        )
+        with django_assert_num_queries(12):
+            resp = c_stud.get(rec_url)
             assert resp.status_code == 200
-            assert len(resp.json()) == 5
+            items_5 = resp.json()
+            assert len(items_5) == 5
+            assert all(item["available_slot_count"] == 3 for item in items_5)
+
+        # Adding 2 more tutors (5 -> 7) MUST keep the exact same 12 constant queries (strict O(1))!
+        _seed_perf_tutor(5)
+        _seed_perf_tutor(6)
+        with django_assert_num_queries(12):
+            resp_7 = c_stud.get(rec_url)
+            assert resp_7.status_code == 200
+            assert len(resp_7.json()) == 7
+
+        # 8) Batched weak-topics selector executes constant 2 queries for multiple pairs
+        with django_assert_num_queries(2):
+            batch_map = get_students_weak_topics_batch(
+                [(student.id, subject.id), (other_student.id, subject.id)]
+            )
+        assert len(batch_map[(student.id, subject.id)]) == 3
+        assert batch_map[(other_student.id, subject.id)] == []
+        assert batch_map[(student.id, subject.id)] == get_student_weak_topics(
+            student.id, subject_id=subject.id
+        )
 
 
 @pytest.mark.django_db
@@ -1570,10 +1639,14 @@ class TestDiagnosticEdgeCases:
         # Distinct rating=5 and clarity_rating=3 -> avg_blended = 4.0
         TutorEvaluation.objects.create(session=sess, rating=5, clarity_rating=3)
 
-        monkeypatch.setattr("apps.scheduling.selectors.compute_available_slots", lambda **_: [])
+        monkeypatch.setattr(
+            "apps.scheduling.selectors.compute_available_slots_batch",
+            lambda tutor_ids, **_: {tid: [] for tid in tutor_ids},
+        )
         # Overbooked (7h > max 5h) -> S_capacity must clamp cleanly to 0.0
         monkeypatch.setattr(
-            "apps.scheduling.selectors.get_tutor_weekly_booked_hours", lambda **_: 7.0
+            "apps.scheduling.selectors.get_tutors_weekly_booked_hours_batch",
+            lambda tutor_ids, **_: {tid: 7.0 for tid in tutor_ids},
         )
 
         resp = _auth_client(student).get(f"/api/tutors/recommendations/?subject_id={subject.id}")

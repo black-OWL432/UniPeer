@@ -184,6 +184,12 @@ SPECTACULAR_SETTINGS = {
     "SERVE_INCLUDE_SCHEMA": False,
     "OAS_VERSION": "3.1.0",
     "COMPONENT_SPLIT_REQUEST": True,
+    "ENUM_NAME_OVERRIDES": {
+        "TutoringRequestStatusEnum": "apps.scheduling.models.TutoringRequest.Status",
+        "TutoringSessionStatusEnum": "apps.scheduling.models.TutoringSession.Status",
+        "DiagnosticQuizStatusEnum": "apps.diagnostics.models.DiagnosticQuiz.Status",
+        "TopicMasteryStatusEnum": ["WEAK", "MODERATE", "STRONG"],
+    },
 }
 
 LOGGING = {

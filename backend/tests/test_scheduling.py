@@ -14,6 +14,13 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import AuditLog, User
 from apps.catalog.models import Subject, Topic, TutorProfile, TutorSubjectOffering
+from apps.diagnostics.models import (
+    DiagnosticQuiz,
+    QuizAnswer,
+    QuizAttempt,
+    QuizOption,
+    QuizQuestion,
+)
 from apps.progress.models import Attendance, TutorEvaluation
 from apps.scheduling.models import (
     DayOfWeek,
@@ -22,7 +29,12 @@ from apps.scheduling.models import (
     TutoringSession,
     WeeklyClassBlock,
 )
-from apps.scheduling.selectors import compute_available_slots, get_tutor_weekly_booked_hours
+from apps.scheduling.selectors import (
+    compute_available_slots,
+    compute_available_slots_batch,
+    get_tutor_weekly_booked_hours,
+    get_tutors_weekly_booked_hours_batch,
+)
 
 KL_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 TEST_PASSWORD = "UniPeerStrong123!"
@@ -1006,8 +1018,11 @@ class TestTutoringRequestsAndGiSTAcceptance:
             }
         ]
         monkeypatch.setattr(
-            "apps.diagnostics.selectors.get_student_weak_topics",
-            lambda sid, sub_id=None: fake_weak if sid == student1.pk else [],
+            "apps.diagnostics.selectors.get_students_weak_topics_batch",
+            lambda pairs: {
+                (sid, sub_id): fake_weak if sid == student1.pk else []
+                for sid, sub_id in pairs
+            },
         )
         incoming_res = t1_client.get(
             "/api/tutoring/requests/",
@@ -1408,8 +1423,8 @@ class TestSessionsAndCoordinatorOverride:
             }
         ]
         monkeypatch.setattr(
-            "apps.diagnostics.selectors.get_student_weak_topics",
-            lambda sid, sub_id=None: fake_weak,
+            "apps.diagnostics.selectors.get_students_weak_topics_batch",
+            lambda pairs: {pair: fake_weak for pair in pairs},
         )
 
         # Tutor list & detail include student_weak_topics, attendance, evaluation
@@ -1700,9 +1715,10 @@ class TestSchedulingQueryEfficiency:
         assert slots_res.status_code == status.HTTP_200_OK
         assert len(slots_res.json()["slots"]) > 0
 
-        # 2. GET /api/tutoring/requests/?mode=tutor with 5 requests: COUNT + SELECT = 2 queries!
+        # 2. GET /api/tutoring/requests/?mode=tutor with 5 unique students (no attempts yet):
+        #    COUNT + SELECT + 1 batched DISTINCT ON weak-topics query = 3 constant queries!
         tutor_client = _auth_client(tutor_user)
-        with django_assert_num_queries(2):
+        with django_assert_num_queries(3):
             req_res = tutor_client.get("/api/tutoring/requests/", {"mode": "tutor"})
         assert req_res.status_code == status.HTTP_200_OK
         assert len(req_res.json()["results"]) == 10
@@ -1713,3 +1729,149 @@ class TestSchedulingQueryEfficiency:
             sess_res = coord_client.get("/api/sessions/", {"mode": "coordinator"})
         assert sess_res.status_code == status.HTTP_200_OK
         assert len(sess_res.json()["results"]) == 5
+
+        # 4. GET /api/sessions/?mode=tutor with 5 unique students (no attempts yet): 3 queries!
+        with django_assert_num_queries(3):
+            tutor_sess_res = tutor_client.get("/api/sessions/", {"mode": "tutor"})
+        assert tutor_sess_res.status_code == status.HTTP_200_OK
+        assert len(tutor_sess_res.json()["results"]) == 5
+
+        # 5. Seed real quiz attempts for ALL 5 students -> still constant 4 queries (strict O(1))!
+        quiz = DiagnosticQuiz.objects.create(
+            subject=subject,
+            created_by=coord,
+            published_by=coord,
+            title="Scheduling Perf Quiz",
+            status=DiagnosticQuiz.Status.PUBLISHED,
+            published_at=timezone.now(),
+        )
+        question = QuizQuestion.objects.create(
+            quiz=quiz,
+            topic=topic1,
+            position=1,
+            question_text="Perf Q1?",
+        )
+        wrong_opt = QuizOption.objects.create(
+            question=question,
+            position=1,
+            option_text="Wrong",
+            is_correct=False,
+        )
+        QuizOption.objects.create(
+            question=question,
+            position=2,
+            option_text="Right",
+            is_correct=True,
+        )
+        for st in students:
+            att = QuizAttempt.objects.create(quiz=quiz, student=st, score=0)
+            QuizAnswer.objects.create(
+                attempt=att,
+                question=question,
+                option=wrong_opt,
+                is_correct=False,
+            )
+
+        # COUNT + SELECT + batched DISTINCT ON + batched QuizAnswer GROUP BY = 4 constant queries
+        with django_assert_num_queries(4):
+            req_with_diag = tutor_client.get("/api/tutoring/requests/", {"mode": "tutor"})
+        assert req_with_diag.status_code == status.HTTP_200_OK
+        assert all(
+            len(item["student_weak_topics"]) == 1
+            and item["student_weak_topics"][0]["classification"] == "WEAK"
+            for item in req_with_diag.json()["results"]
+        )
+
+        with django_assert_num_queries(4):
+            sess_with_diag = tutor_client.get("/api/sessions/", {"mode": "tutor"})
+        assert sess_with_diag.status_code == status.HTTP_200_OK
+        assert all(
+            len(item["student_weak_topics"]) == 1
+            and item["student_weak_topics"][0]["classification"] == "WEAK"
+            for item in sess_with_diag.json()["results"]
+        )
+
+    def test_batched_scheduling_selectors_match_single_and_isolate_tutors(
+        self,
+        django_assert_num_queries,
+    ):
+        tutor1_user, tutor1 = _make_approved_tutor("batch_t1@mmu.edu.my", max_weekly_hours=10)
+        tutor2_user, tutor2 = _make_approved_tutor("batch_t2@mmu.edu.my", max_weekly_hours=10)
+        student = _make_user("batch_student@mmu.edu.my")
+        other_student = _make_user("batch_other@mmu.edu.my")
+        subject, topic1, _ = _make_subject_and_topics(code="BAT2104")
+
+        for tutor in (tutor1, tutor2):
+            TutorAvailability.objects.create(
+                tutor=tutor,
+                day_of_week=DayOfWeek.MONDAY,
+                start_time=time(10, 0),
+                end_time=time(14, 0),
+                is_active=True,
+            )
+
+        future_mon = _future_monday()
+        # Tutor 1 has a class block at 11:00-12:00 and a scheduled session at 12:00-13:00.
+        # Tutor 2 has neither, so Tutor 1's blockers MUST NOT leak onto Tutor 2!
+        WeeklyClassBlock.objects.create(
+            user=tutor1_user,
+            day_of_week=DayOfWeek.MONDAY,
+            start_time=time(11, 0),
+            end_time=time(12, 0),
+            label="Tutor 1 Lecture",
+        )
+        _create_direct_session(
+            student=other_student,
+            tutor=tutor1,
+            subject=subject,
+            topic=topic1,
+            start_at=datetime.combine(future_mon, time(12, 0), tzinfo=KL_TZ),
+            end_at=datetime.combine(future_mon, time(13, 0), tzinfo=KL_TZ),
+            session_status=TutoringSession.Status.SCHEDULED,
+        )
+        # Student has a class block at 10:00-11:00 -> blocks BOTH tutors
+        WeeklyClassBlock.objects.create(
+            user=student,
+            day_of_week=DayOfWeek.MONDAY,
+            start_time=time(10, 0),
+            end_time=time(11, 0),
+            label="Student Lecture",
+        )
+
+        # Batched booked hours: 1 query for both tutors
+        with django_assert_num_queries(1):
+            hours_map = get_tutors_weekly_booked_hours_batch(
+                [tutor1.pk, tutor2.pk],
+                future_mon,
+            )
+        assert hours_map == {tutor1.pk: 1.0, tutor2.pk: 0.0}
+        assert hours_map[tutor1.pk] == get_tutor_weekly_booked_hours(tutor1.pk, future_mon)
+        assert hours_map[tutor2.pk] == get_tutor_weekly_booked_hours(tutor2.pk, future_mon)
+
+        # Batched slots: fixed 6 queries for BOTH tutors combined
+        with django_assert_num_queries(6):
+            slots_map = compute_available_slots_batch(
+                tutor_ids=[tutor1.pk, tutor2.pk],
+                student_id=student.pk,
+                date_from=future_mon,
+                date_to=future_mon,
+                duration_minutes=60,
+            )
+
+        assert slots_map[tutor1.pk] == compute_available_slots(
+            tutor_id=tutor1.pk,
+            student_id=student.pk,
+            date_from=future_mon,
+            date_to=future_mon,
+            duration_minutes=60,
+        )
+        assert slots_map[tutor2.pk] == compute_available_slots(
+            tutor_id=tutor2.pk,
+            student_id=student.pk,
+            date_from=future_mon,
+            date_to=future_mon,
+            duration_minutes=60,
+        )
+        # Tutor 1 only free 13:00-14:00 (1 slot); Tutor 2 free 11:00-14:00 (3 slots)
+        assert len(slots_map[tutor1.pk]) == 1
+        assert len(slots_map[tutor2.pk]) == 3

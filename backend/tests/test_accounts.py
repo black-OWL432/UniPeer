@@ -384,8 +384,8 @@ class TestAuthMeDashboardBadges:
         client = APIClient()
         client.force_authenticate(user=student)
 
-        # Default stub selector returns [] -> weak_topics == 0, constant 3 queries
-        with django_assert_num_queries(3):
+        # Real get_student_weak_topics runs 1 DISTINCT ON query -> 4 constant queries total
+        with django_assert_num_queries(4):
             res = client.get("/api/auth/me/")
         assert res.status_code == status.HTTP_200_OK
         body = res.json()
@@ -492,7 +492,8 @@ class TestAuthMeDashboardBadges:
 
         client = APIClient()
         client.force_authenticate(user=tutor_user)
-        with django_assert_num_queries(3):
+        # Real get_student_weak_topics runs 1 DISTINCT ON query -> 4 constant queries total
+        with django_assert_num_queries(4):
             res = client.get("/api/auth/me/")
         assert res.status_code == status.HTTP_200_OK
         badges = res.json()["dashboard_badges"]

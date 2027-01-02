@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -91,6 +92,107 @@ def build_attempt_topic_breakdown(answers: Iterable[QuizAnswer]) -> list[dict[st
     return breakdown
 
 
+def _build_weak_topic_item(row: dict[str, Any]) -> dict[str, Any]:
+    """Convert an aggregated QuizAnswer values row into the weak-topic payload dict."""
+    total = int(row["total"])
+    correct = int(row["correct"])
+    accuracy = round((correct / total) * 100.0, 2) if total else 0.0
+    classification = classify_topic_accuracy(accuracy)
+    return {
+        "topic_id": row["question__topic_id"],
+        "topic_name": row["question__topic__name"],
+        "subject_id": row["question__topic__subject_id"],
+        "subject_code": row["question__topic__subject__code"],
+        "correct": correct,
+        "total": total,
+        "accuracy": accuracy,
+        "classification": classification,
+    }
+
+
+def _sort_weak_topics(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort weak-topic items with WEAK topics and lowest accuracy first."""
+    items.sort(
+        key=lambda item: (
+            _CLASSIFICATION_ORDER[item["classification"]],
+            item["accuracy"],
+            item["subject_code"],
+            item["topic_name"],
+            item["topic_id"],
+        )
+    )
+    return items
+
+
+def get_students_weak_topics_batch(
+    pairs: Iterable[tuple[int, int]],
+    *,
+    only_weak: bool = False,
+) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    """Batch-fetch latest diagnostic topic mastery for (student_id, subject_id) pairs.
+
+    Executes at most 2 SQL queries (1 PostgreSQL DISTINCT ON latest-attempts query +
+    1 grouped QuizAnswer aggregation) regardless of the number of requested pairs.
+    """
+    unique_pairs = set(pairs)
+    if not unique_pairs:
+        return {}
+
+    results: dict[tuple[int, int], list[dict[str, Any]]] = {pair: [] for pair in unique_pairs}
+
+    by_subject: dict[int, list[int]] = defaultdict(list)
+    by_student: dict[int, list[int]] = defaultdict(list)
+    for student_id, subject_id in unique_pairs:
+        by_subject[subject_id].append(student_id)
+        by_student[student_id].append(subject_id)
+
+    pair_filter = Q()
+    if len(by_subject) <= len(by_student):
+        for subject_id, student_ids in by_subject.items():
+            pair_filter |= Q(quiz__subject_id=subject_id, student_id__in=student_ids)
+    else:
+        for student_id, subject_ids in by_student.items():
+            pair_filter |= Q(student_id=student_id, quiz__subject_id__in=subject_ids)
+
+    latest_attempt_ids = list(
+        QuizAttempt.objects.filter(pair_filter)
+        .order_by("student_id", "quiz_id", "-attempted_at", "-id")
+        .distinct("student_id", "quiz_id")
+        .values_list("id", flat=True)
+    )
+    if not latest_attempt_ids:
+        return results
+
+    aggregated_rows = (
+        QuizAnswer.objects.filter(attempt_id__in=latest_attempt_ids)
+        .values(
+            "attempt__student_id",
+            "attempt__quiz__subject_id",
+            "question__topic_id",
+            "question__topic__name",
+            "question__topic__subject_id",
+            "question__topic__subject__code",
+        )
+        .annotate(
+            total=Count("id"),
+            correct=Count("id", filter=Q(is_correct=True)),
+        )
+    )
+
+    for row in aggregated_rows:
+        item = _build_weak_topic_item(row)
+        if only_weak and item["classification"] != "WEAK":
+            continue
+        key = (row["attempt__student_id"], row["attempt__quiz__subject_id"])
+        if key in results:
+            results[key].append(item)
+
+    for items in results.values():
+        _sort_weak_topics(items)
+
+    return results
+
+
 def get_student_weak_topics(
     student_id: int,
     subject_id: int | None = None,
@@ -114,12 +216,15 @@ def get_student_weak_topics(
         "classification": "WEAK" | "MODERATE" | "STRONG",
     }
     """
-    attempt_qs = QuizAttempt.objects.filter(student_id=student_id)
     if subject_id is not None:
-        attempt_qs = attempt_qs.filter(quiz__subject_id=subject_id)
+        return get_students_weak_topics_batch(
+            [(student_id, subject_id)],
+            only_weak=only_weak,
+        )[(student_id, subject_id)]
 
     latest_attempt_ids = list(
-        attempt_qs.order_by("quiz_id", "-attempted_at", "-id")
+        QuizAttempt.objects.filter(student_id=student_id)
+        .order_by("quiz_id", "-attempted_at", "-id")
         .distinct("quiz_id")
         .values_list("id", flat=True)
     )
@@ -142,35 +247,12 @@ def get_student_weak_topics(
 
     results: list[dict[str, Any]] = []
     for row in aggregated_rows:
-        total = int(row["total"])
-        correct = int(row["correct"])
-        accuracy = round((correct / total) * 100.0, 2) if total else 0.0
-        classification = classify_topic_accuracy(accuracy)
-        if only_weak and classification != "WEAK":
+        item = _build_weak_topic_item(row)
+        if only_weak and item["classification"] != "WEAK":
             continue
-        results.append(
-            {
-                "topic_id": row["question__topic_id"],
-                "topic_name": row["question__topic__name"],
-                "subject_id": row["question__topic__subject_id"],
-                "subject_code": row["question__topic__subject__code"],
-                "correct": correct,
-                "total": total,
-                "accuracy": accuracy,
-                "classification": classification,
-            }
-        )
+        results.append(item)
 
-    results.sort(
-        key=lambda item: (
-            _CLASSIFICATION_ORDER[item["classification"]],
-            item["accuracy"],
-            item["subject_code"],
-            item["topic_name"],
-            item["topic_id"],
-        )
-    )
-    return results
+    return _sort_weak_topics(results)
 
 
 def _parse_slot_start(value: Any) -> datetime:
@@ -298,23 +380,26 @@ def recommend_tutors(
             .distinct()
         )
 
+    slots_by_tutor = scheduling_selectors.compute_available_slots_batch(
+        tutor_ids=tutor_ids,
+        student_id=student.id,
+        date_from=effective_from,
+        date_to=effective_to,
+        duration_minutes=60,
+    )
+    booked_hours_by_tutor = scheduling_selectors.get_tutors_weekly_booked_hours_batch(
+        tutor_ids=tutor_ids,
+        reference_date=effective_from,
+    )
+
     recommendations: list[dict[str, Any]] = []
     for offering in offerings:
         tutor_profile = offering.tutor
         tutor_user = tutor_profile.user
         tutor_id = tutor_profile.pk
 
-        slots = scheduling_selectors.compute_available_slots(
-            tutor_id=tutor_id,
-            student_id=student.id,
-            date_from=effective_from,
-            date_to=effective_to,
-            duration_minutes=60,
-        )
-        raw_booked_hours = scheduling_selectors.get_tutor_weekly_booked_hours(
-            tutor_id=tutor_id,
-            reference_date=effective_from,
-        )
+        slots = slots_by_tutor.get(tutor_id, [])
+        raw_booked_hours = booked_hours_by_tutor.get(tutor_id, 0.0)
 
         available_slot_count = len(slots)
         booked_hours = max(0.0, float(raw_booked_hours))

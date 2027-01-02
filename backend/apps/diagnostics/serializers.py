@@ -17,14 +17,8 @@ from apps.diagnostics.models import (
 from apps.diagnostics.selectors import build_attempt_topic_breakdown
 
 
-@extend_schema_field(
-    {
-        "type": "string",
-        "description": "Topic mastery status: WEAK (<70%), MODERATE (70-84.9%), or STRONG (>=85%).",
-    }
-)
 class TopicMasteryStatusField(serializers.ChoiceField):
-    """Choice field for attempt topic breakdown status without colliding with Quiz StatusEnum."""
+    """Choice field for attempt topic breakdown status (mapped to TopicMasteryStatusEnum)."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(choices=["WEAK", "MODERATE", "STRONG"], **kwargs)
