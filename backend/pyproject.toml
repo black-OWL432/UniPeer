@@ -6,10 +6,35 @@ requires-python = ">=3.13"
 dependencies = [
     "django>=6.1.4",
     "django-cors-headers>=4.9.0",
+    "django-filter>=26.2",
     "djangorestframework>=3.18.3",
+    "drf-spectacular>=0.30.0",
     "gunicorn>=27.0.1",
-    "psycopg[binary]>=3.3.11",
+    "psycopg[binary,pool]>=3.3.11",
 ]
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "model-bakery>=1.26.0",
+    "pytest>=9.2.0",
+    "pytest-django>=4.14.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+python_files = ["tests.py", "test_*.py", "*_tests.py"]
+testpaths = ["apps", "tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "DJ"]
+
+[tool.ruff.lint.per-file-ignores]
+"*/migrations/*.py" = ["E501"]

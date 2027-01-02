@@ -6,7 +6,7 @@ Peer tutoring and academic support platform.
 
 - **Frontend (`frontend/`)**: React, TypeScript, Vite, Material UI (MUI), React Router. Managed with **`npm`** (`package.json` + `package-lock.json` — use `npm`, not `pnpm`). Production image serves the Vite bundle with Nginx and proxies `/api/` to `api:8000`.
 - **Backend (`backend/`)**: Python 3.13, Django, Django REST Framework (DRF), `psycopg`, `django-cors-headers`, Gunicorn. Managed with **`uv`** (`pyproject.toml` + `uv.lock` — use `uv add`, not `uv pip` or `requirements.txt`).
-- **Database (`db/`)**: PostgreSQL 18 (`postgres:18`) with `btree_gist` enabled via `db/init/01-extensions.sql`.
+- **Database (`db/`)**: PostgreSQL 19 (`postgres:19`) with `btree_gist` enabled via `db/init/01-extensions.sql`.
 - **Containers & CI**: `frontend/Dockerfile` (`unipeer-web`), `backend/Dockerfile` (`unipeer-api`), `docker-compose.yml` (GHCR: `ghcr.io/black-owl432/unipeer-web` & `ghcr.io/black-owl432/unipeer-api`), and `.github/workflows/docker.yml`.
 
 ## Git & PR Workflow
